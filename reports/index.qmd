@@ -1,0 +1,550 @@
+---
+title: "Revenus et paiements"
+subtitle: "Suivi de l’activité par abonnement"
+pagetitle: "Revenus et paiements | SaaS Revenue Analytics"
+description-meta: "Analyse de la facturation, des revenus récurrents et des paiements d'un éditeur de logiciels par abonnement. Résultats, écarts au budget et points à examiner."
+lang: fr
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    html-math-method: plain
+    toc: false
+execute:
+  echo: false
+  warning: false
+jupyter: python3
+---
+
+```{python}
+# The report only reads dbt models: business rules stay in dbt, never here.
+import duckdb
+import plotly.graph_objects as go
+from IPython.display import HTML, Markdown, display
+
+con = duckdb.connect("../data/saas.duckdb", read_only=True)
+
+MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+BLUE = "#0072b2"
+ORANGE = "#c2410c"
+plotly_loaded = False
+
+
+# Formatters return "n/a" for a missing value, such as a rate on an empty population.
+def euros(value):
+    return "n/a" if value is None else f"{value:,.0f}".replace(",", "\u00a0") + "\u00a0€"
+
+
+def signed_euros(value):
+    return "n/a" if value is None else f"{value:+,.0f}".replace(",", "\u00a0") + "\u00a0€"
+
+
+def percent(value):
+    return "n/a" if value is None else f"{value * 100:.1f}".replace(".", ",") + "\u00a0%"
+
+
+def days(value):
+    return "n/a" if value is None else f"{value:.0f}\u00a0jours"
+
+
+def month_name(day):
+    return MONTHS[day.month - 1]
+
+
+def long_date(day):
+    number = "1er" if day.day == 1 else str(day.day)
+    return f"{number} {month_name(day)} {day.year}"
+
+
+def of_name(name):
+    return f"d'{name}" if name[0].lower() in "aeiouyéèh" else f"de {name}"
+
+
+def and_list(words):
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " et " + words[-1]
+
+
+def in_months(words):
+    if not words:
+        return ""
+    return "en " + words[0] if len(words) == 1 else "en " + ", en ".join(words[:-1]) + " et en " + words[-1]
+
+
+def favorable_pattern(flags):
+    # Hatching repeats what color says, so unfavorable bars stay visible without color.
+    return dict(shape=["" if flag else "/" for flag in flags], fgcolor="white", size=7, solidity=0.25)
+
+
+def show_chart(figure, description):
+    # Plotly's script loads once, with the first chart of the page.
+    global plotly_loaded
+    figure.update_layout(template="plotly_white", separators=", ", margin=dict(l=10, r=10, t=30, b=10))
+    chart = figure.to_html(
+        full_html=False,
+        include_plotlyjs=False if plotly_loaded else "cdn",
+        config={"displayModeBar": False, "responsive": True},
+    )
+    plotly_loaded = True
+    display(HTML(f'<div role="img" aria-label="{description}">{chart}</div>'))
+
+
+budget = con.execute("""
+    select
+        budget_month,
+        billed_amount_eur,
+        budget_billed_eur,
+        billed_variance_eur,
+        closing_mrr_eur,
+        budget_closing_mrr_eur,
+        mrr_variance_eur
+    from analytics_marts.mart_budget_vs_actual
+    order by budget_month
+""").fetchall()
+movements = con.execute("""
+    select
+        mrr_month,
+        opening_mrr_eur,
+        new_mrr_eur + expansion_mrr_eur + reactivation_mrr_eur as gained_eur,
+        contraction_mrr_eur + churned_mrr_eur as lost_eur,
+        closing_mrr_eur,
+        closing_customer_count,
+        gross_mrr_churn_rate,
+        churned_mrr_eur,
+        contraction_mrr_eur,
+        new_mrr_eur,
+        new_customer_count,
+        churned_customer_count
+    from analytics_marts.mart_monthly_mrr
+    order by mrr_month
+""").fetchall()
+customers = con.execute("""
+    select d.customer_name, sum(b.billed_amount_eur) as billed_amount_eur
+    from analytics_marts.mart_customer_monthly_billing as b
+    inner join analytics_marts.dim_customers as d
+        on b.customer_id = d.customer_id
+    group by 1
+    order by 2
+""").fetchall()
+open_invoices = con.execute("""
+    select d.customer_name, o.invoice_date, o.due_date, o.amount_eur, o.days_overdue, o.aging_bucket, o.closing_date
+    from analytics_marts.mart_open_invoices as o
+    inner join analytics_marts.dim_customers as d
+        on o.customer_id = d.customer_id
+    order by o.days_overdue desc, o.invoice_date, d.customer_name
+""").fetchall()
+payments = con.execute("""
+    select d.customer_name, p.paid_invoice_count, p.total_days_to_pay, p.avg_days_to_pay, p.late_paid_invoice_count
+    from analytics_marts.mart_customer_payment_behavior as p
+    inner join analytics_marts.dim_customers as d
+        on p.customer_id = d.customer_id
+    order by p.avg_days_to_pay
+""").fetchall()
+term_days = con.execute("select max(due_date - invoice_date) from analytics_marts.fct_invoices").fetchone()[0]
+cursor = con.execute("select * from analytics_marts.mart_finance_kpis")
+kpi = dict(zip([column[0] for column in cursor.description], cursor.fetchone()))
+plans = con.execute("""
+    select plan_code, active_subscription_count, closing_mrr_eur, mrr_share
+    from analytics_marts.mart_monthly_mrr_by_plan
+    where mrr_month = (select max(mrr_month) from analytics_marts.mart_monthly_mrr_by_plan)
+    order by closing_mrr_eur desc
+""").fetchall()
+countries = con.execute("""
+    select d.country_code, sum(b.billed_amount_eur) as billed_amount_eur
+    from analytics_marts.mart_customer_monthly_billing as b
+    inner join analytics_marts.dim_customers as d
+        on b.customer_id = d.customer_id
+    group by 1
+    order by 2 desc
+""").fetchall()
+
+first_month, last_month = budget[0], budget[-1]
+total_billed = sum(row[1] for row in budget)
+total_budget = sum(row[2] for row in budget)
+total_variance = sum(row[3] for row in budget)
+worst_billed = min(budget, key=lambda row: row[3])
+worst_churn = min(movements, key=lambda row: row[3])
+largest_mrr_gap = min(row[6] for row in budget)
+gap_months = in_months([month_name(row[0]) for row in budget if row[6] == largest_mrr_gap])
+open_total = kpi["open_amount_eur"]
+overdue_total = kpi["overdue_amount_eur"]
+top_name, top_amount = customers[-1]
+closing_date = kpi["closing_date"]
+
+display(HTML(
+    f'<p class="report-period">{month_name(first_month[0]).capitalize()} à {month_name(last_month[0])} {last_month[0].year}'
+    '<span class="report-context">Données fictives</span></p>'
+))
+
+display(Markdown(
+    "**Atteindre le budget, conserver ses clients et encaisser les factures sont trois enjeux distincts.** "
+    "Ce rapport les examine ensemble pour suivre l'activité d'un éditeur de logiciels par abonnement (SaaS). "
+    "Il met en évidence les résultats, les écarts et les points à approfondir avec les équipes. "
+    "Le [lexique](#lexique) explique les termes financiers utilisés."
+))
+
+tiles = [
+    ("Chiffre d’affaires facturé HT", euros(total_billed)),
+    (f"Revenu mensuel récurrent (MRR), fin {month_name(last_month[0])}", euros(last_month[4])),
+    ("Factures échues non réglées", euros(overdue_total)),
+    ("Délai pondéré des factures réglées", days(kpi["amount_weighted_days_to_pay"])),
+]
+display(HTML(
+    '<div class="tiles">'
+    + "".join(f'<div class="tile"><div class="tile-label">{label}</div><div class="tile-value">{value}</div></div>' for label, value in tiles)
+    + "</div>"
+))
+
+loss_sentence = ""
+if worst_churn[3] < 0:
+    loss_month = month_name(worst_churn[0])
+    lost = -worst_churn[3]
+    churned, contracted, new_mrr, new_count, churn_count = worst_churn[7] < 0, worst_churn[8] < 0, worst_churn[9], worst_churn[10], worst_churn[11]
+    if worst_churn[2] >= lost:
+        if new_mrr >= lost:
+            source = "l'arrivée d'un nouveau client compense" if new_count == 1 else f"l'arrivée de {new_count} nouveaux clients compense"
+        else:
+            source = "les gains du même mois compensent"
+        if churned and not contracted:
+            cause = "à une résiliation" if churn_count == 1 else f"à {churn_count} résiliations"
+            hidden = "un départ" if churn_count == 1 else "des départs"
+        else:
+            cause = "aux baisses d'abonnement" if not churned else "aux résiliations et aux baisses d'abonnement"
+            hidden = "des pertes"
+        trend = "la stabilité" if worst_churn[4] == worst_churn[1] else "la hausse"
+        loss_sentence = f" En {loss_month}, {source} la perte de {euros(lost)} liée {cause}. Derrière {trend} du total, il y a donc {hidden}."
+    else:
+        cause = " et ".join(label for flag, label in ((churned, "résiliation"), (contracted, "baisse d'abonnement")) if flag)
+        offset = "aucun gain ne la compense le même mois" if worst_churn[2] == 0 else f"les gains du même mois n'en compensent que {euros(worst_churn[2])}"
+        loss_sentence = f" En {loss_month}, {euros(lost)} de MRR sont perdus par {cause}, et {offset}."
+
+attention = ""
+if largest_mrr_gap < 0:
+    attention = f"\n- **Écart au budget des abonnements.** Le MRR est inférieur à son objectif de {euros(-largest_mrr_gap)} {gap_months}, son plus fort écart défavorable sur la période."
+    masked = [month_name(row[0]) for row in budget if row[6] == largest_mrr_gap and row[3] >= 0]
+    if masked:
+        attention += f" {in_months(masked).capitalize()}, le chiffre d'affaires facturé atteint pourtant son budget. Le suivi des abonnements révèle ainsi un écart que le total facturé ne montre pas."
+
+receivables_sentence = f"Au {long_date(closing_date)}, aucune facture n'attend de paiement."
+if open_total > 0:
+    receivables_sentence = (
+        f"Au {long_date(closing_date)}, {euros(open_total)} de factures restent à encaisser, "
+        f"dont {euros(overdue_total)} ont dépassé leur échéance ({percent(kpi['overdue_share_rate'])})."
+    )
+display(Markdown(f"""
+## Ce qu'il faut retenir
+
+- **Activité.** De {month_name(first_month[0])} à {month_name(last_month[0])}, le chiffre d'affaires facturé atteint {euros(total_billed)} hors taxes, soit {percent(kpi['billed_budget_attainment_rate'])} du budget.
+- **Revenu récurrent.** Le revenu mensuel récurrent (MRR) atteint {euros(last_month[4])} fin {month_name(last_month[0])}, pour un objectif de {euros(last_month[5])}.{loss_sentence}{attention}
+- **Factures restant à encaisser.** {receivables_sentence}
+"""))
+```
+
+## Les points à approfondir avec les équipes
+
+```{python}
+checks = []
+# The three oldest overdue invoices are named, the others are summed up, so the table stays short.
+long_overdue = [row for row in open_invoices if row[4] > 30]
+for name, invoice_date, _, amount, days_overdue, _, _ in long_overdue[:3]:
+    checks.append((
+        f"La facture {of_name(name)} du {long_date(invoice_date)}, de {euros(amount)}, est échue depuis {days_overdue}\u00a0jours.",
+        "Faire le point avec la comptabilité clients sur les relances, un éventuel litige et les perspectives de règlement.",
+    ))
+if len(long_overdue) > 3:
+    others = long_overdue[3:]
+    checks.append((
+        f"{len(others)} autres factures, pour {euros(sum(row[3] for row in others))}, sont échues depuis plus de 30\u00a0jours.",
+        "Examiner les relances et les éventuels litiges, en commençant par les montants les plus élevés.",
+    ))
+
+slow = [row for row in reversed(payments) if term_days is not None and row[3] > term_days]
+if slow:
+    verb = "règle" if len(slow) == 1 else "règlent"
+    checks.append((
+        f"{and_list([row[0] for row in slow])} {verb} en moyenne après l'échéance, "
+        f"en {and_list([f'{row[3]:.0f}' for row in slow])}\u00a0jours pour {term_days}\u00a0jours prévus.",
+        "Vérifier les conditions de paiement réellement accordées et le suivi des relances.",
+    ))
+
+if largest_mrr_gap < 0:
+    checks.append((
+        f"Le MRR est sous son objectif de {euros(-largest_mrr_gap)} {gap_months}.",
+        "Comparer les arrivées, départs et changements d'abonnement aux hypothèses du budget. Vérifier également les décalages de calendrier.",
+    ))
+
+if kpi["top_3_customers_share"] is not None and kpi["top_3_customers_share"] >= 0.5:
+    checks.append((
+        f"Les trois premiers clients représentent {percent(kpi['top_3_customers_share'])} du chiffre d'affaires facturé, "
+        f"dont {percent(kpi['top_customer_share'])} pour {top_name}.",
+        "Examiner les échéances de renouvellement et les échanges commerciaux avec ces comptes pour évaluer la continuité de leur contribution.",
+    ))
+
+if checks:
+    display(Markdown(
+        "Les chiffres permettent de repérer les écarts. Pour en comprendre les causes et décider des suites à donner, "
+        "les vérifications suivantes sont à mener avec les équipes concernées."
+    ))
+    table = ["| Constat | À vérifier |", "|:---|:---|"]
+    table += [f"| {fact} | {question} |" for fact, question in checks]
+    display(Markdown("\n".join(table)))
+else:
+    display(Markdown("Aucun point ne ressort des critères examinés ici sur la période."))
+```
+
+## Le budget est-il atteint ?
+
+```{python}
+direction = "dépasse le budget" if total_variance >= 0 else "reste sous le budget"
+if worst_billed[3] < 0:
+    budget_detail = f"L'écart défavorable le plus important se situe en {month_name(worst_billed[0])}, avec {euros(-worst_billed[3])} de moins que prévu. "
+else:
+    budget_detail = "Le budget de facturation est atteint ou dépassé chaque mois. "
+display(Markdown(
+    f"Sur la période, le chiffre d'affaires facturé {direction} de {euros(abs(total_variance))}. "
+    + budget_detail
+    + "Le détail mensuel permet de voir comment se forme le résultat de la période. "
+    "Les barres hachurées signalent les mois sous le budget."
+))
+
+figure = go.Figure()
+figure.add_bar(
+    x=[month_name(row[0]) for row in budget],
+    y=[float(row[3]) for row in budget],
+    marker=dict(
+        color=[BLUE if row[3] >= 0 else ORANGE for row in budget],
+        pattern=favorable_pattern([row[3] >= 0 for row in budget]),
+        cornerradius=4,
+    ),
+    text=[signed_euros(row[3]) for row in budget],
+    textposition="outside",
+    cliponaxis=False,
+    hovertemplate="%{x} : %{y:+,.0f} €<extra></extra>",
+)
+figure.update_layout(height=300, yaxis=dict(ticksuffix=" €", zeroline=True, zerolinecolor="#898781", zerolinewidth=1))
+show_chart(figure, "Barres de l'écart mensuel entre le chiffre d'affaires facturé et le budget")
+
+table = [
+    "| Mois | CA facturé | Budget de CA | Écart | MRR | Objectif de MRR | Écart |",
+    "|:---|---:|---:|---:|---:|---:|---:|",
+]
+for row in budget:
+    table.append(f"| {month_name(row[0]).capitalize()} | {euros(row[1])} | {euros(row[2])} | {signed_euros(row[3])} | {euros(row[4])} | {euros(row[5])} | {signed_euros(row[6])} |")
+table.append(f"| **Total** | **{euros(total_billed)}** | **{euros(total_budget)}** | **{signed_euros(total_variance)}** | | | |")
+display(Markdown("\n".join(table)))
+```
+
+## Facturation et abonnements racontent-ils la même évolution ?
+
+```{python}
+# The data does not flag one-off invoices, so the comment describes the gap without naming its cause.
+above = [f"{month_name(row[0])} ({euros(row[1] - row[4])})" for row in budget if row[1] > row[4]]
+below = [f"{month_name(row[0])} ({euros(row[4] - row[1])})" for row in budget if row[1] < row[4]]
+gap_sentences = []
+if above:
+    gap_sentences.append(f"Le chiffre d'affaires facturé dépasse le MRR {in_months(above)}.")
+if below:
+    gap_sentences.append(f"{'Il' if above else 'Le chiffre d’affaires facturé'} est inférieur au MRR {in_months(below)}.")
+if gap_sentences:
+    gap_sentences.append("Le détail des factures et des abonnements doit permettre d'expliquer ces écarts. Les factures ponctuelles ne sont pas identifiées comme telles dans les données.")
+else:
+    gap_sentences.append(
+        "Chaque mois, le chiffre d'affaires facturé est égal au MRR. "
+        "Cette égalité ne prouve pas l'absence de facture ponctuelle, qu'une annulation pourrait compenser."
+    )
+display(Markdown(
+    "La facturation mesure les montants émis pendant le mois, hors annulations. "
+    "Le revenu mensuel récurrent (MRR) mesure les abonnements encore actifs à la fin de ce mois. "
+    "Une facture ponctuelle, une annulation ou un décalage entre l'abonnement et sa facturation peut faire diverger les deux courbes. "
+    + " ".join(gap_sentences)
+))
+
+labels = [month_name(row[0]) for row in budget]
+figure = go.Figure()
+figure.add_scatter(x=labels, y=[float(row[1]) for row in budget], name="CA facturé", mode="lines+markers", line=dict(color=BLUE, width=2), marker=dict(symbol="circle", size=8), hovertemplate="%{y:,.0f} €")
+figure.add_scatter(x=labels, y=[float(row[4]) for row in budget], name="MRR", mode="lines+markers", line=dict(color=ORANGE, width=2, dash="dash"), marker=dict(symbol="square", size=8), hovertemplate="%{y:,.0f} €")
+figure.update_layout(height=320, hovermode="x unified", yaxis=dict(rangemode="tozero", ticksuffix=" €"), legend=dict(orientation="h", y=1.12))
+show_chart(figure, "Courbes mensuelles du chiffre d'affaires facturé et du MRR")
+```
+
+## Ce qui fait évoluer le revenu récurrent
+
+```{python}
+display(Markdown(
+    f"Le MRR passe de {euros(movements[0][4])} fin {month_name(movements[0][0])} à {euros(movements[-1][4])} fin {month_name(movements[-1][0])}. "
+    "Pour comprendre cette évolution, le tableau distingue les revenus gagnés et perdus chaque mois. "
+    "Une arrivée peut compenser un départ et laisser le total inchangé."
+))
+if kpi["net_revenue_retention_rate"] is not None:
+    base_month = month_name(kpi["retention_base_month"])
+    display(Markdown(
+        f"Que devient le revenu des clients déjà présents fin {base_month} ? "
+        f"Fin {month_name(last_month[0])}, ces mêmes clients apportent "
+        f"{percent(kpi['net_revenue_retention_rate'])} de leur MRR de référence. C'est la rétention nette. "
+        f"Sans les hausses de revenu par client, la part conservée est de {percent(kpi['gross_revenue_retention_rate'])}. "
+        "Cette rétention brute permet de mesurer les pertes sans qu'une hausse chez un autre client les compense."
+    ))
+
+table = [
+    "| Mois | Début du mois | Gagné | Perdu | Fin du mois | Clients | Churn brut |",
+    "|:---|---:|---:|---:|---:|---:|---:|",
+]
+for row in movements:
+    table.append(f"| {month_name(row[0]).capitalize()} | {euros(row[1])} | {euros(row[2])} | {euros(row[3])} | {euros(row[4])} | {row[5]} | {percent(row[6])} |")
+display(Markdown("\n".join(table)))
+
+table = [
+    f"| Offre, fin {month_name(last_month[0])} | Abonnements | MRR | Part du MRR |",
+    "|:---|---:|---:|---:|",
+]
+for plan_code, subscription_count, plan_mrr, share in plans:
+    table.append(f"| {plan_code.capitalize()} | {subscription_count} | {euros(plan_mrr)} | {percent(share)} |")
+display(Markdown("\n".join(table)))
+```
+
+## Quelle place occupent les principaux clients ?
+
+```{python}
+display(Markdown(
+    f"{top_name} représente {percent(kpi['top_customer_share'])} du chiffre d'affaires facturé sur la période, "
+    f"et les trois premiers clients {percent(kpi['top_3_customers_share'])}. "
+    "Cette concentration invite à suivre les renouvellements de ces comptes avec attention. "
+    "Leur contribution passée ne garantit pas leur revenu futur."
+))
+
+figure = go.Figure()
+figure.add_bar(
+    x=[float(customer[1]) for customer in customers],
+    y=[customer[0] for customer in customers],
+    orientation="h",
+    marker=dict(color=BLUE, cornerradius=4),
+    text=[euros(customer[1]) for customer in customers],
+    textposition="outside",
+    cliponaxis=False,
+    hovertemplate="%{y} : %{x:,.0f} €<extra></extra>",
+)
+figure.update_layout(height=300, xaxis=dict(visible=False, range=[0, float(top_amount) * 1.18]), yaxis=dict(automargin=True))
+show_chart(figure, "Barres du chiffre d'affaires facturé par client")
+
+table = ["| Pays | CA facturé | Part |", "|:---|---:|---:|"]
+for country_code, country_billed in countries:
+    table.append(f"| {country_code} | {euros(country_billed)} | {percent(country_billed / total_billed)} |")
+display(Markdown("\n".join(table)))
+```
+
+## Que reste-t-il à encaisser ?
+
+```{python}
+if open_invoices:
+    display(Markdown(
+        f"Au {long_date(closing_date)}, {euros(open_total)} de factures restent à encaisser, dont {euros(overdue_total)} ont dépassé leur échéance. "
+        "Le premier tableau distingue les factures encore dans les délais de celles dont l'échéance est dépassée. "
+        "Ce classement, appelé balance âgée, aide à organiser le suivi des paiements. Le second tableau détaille chaque facture."
+    ))
+else:
+    display(Markdown(f"Au {long_date(closing_date)}, aucune facture n'attend de paiement."))
+
+buckets = {
+    "not_due": "Pas encore échues",
+    "1_30_days": "En retard de 1 à 30 jours",
+    "31_60_days": "En retard de 31 à 60 jours",
+    "61_90_days": "En retard de 61 à 90 jours",
+    "over_90_days": "En retard de plus de 90 jours",
+}
+table = ["| Retard | Factures | Montant |", "|:---|---:|---:|"]
+for bucket, label in buckets.items():
+    amounts = [invoice[3] for invoice in open_invoices if invoice[5] == bucket]
+    table.append(f"| {label} | {len(amounts)} | {euros(sum(amounts))} |")
+table.append(f"| **Total** | **{len(open_invoices)}** | **{euros(open_total)}** |")
+display(Markdown("\n".join(table)))
+```
+
+```{python}
+if open_invoices:
+    table = ["| Client | Émise le | Échéance | Montant | Retard |", "|:---|:---|:---|---:|---:|"]
+    for name, invoice_date, due, amount, days_overdue, _, _ in open_invoices:
+        delay = f"{days_overdue}\u00a0jours" if days_overdue > 0 else "Pas encore échue"
+        table.append(f"| {name} | {long_date(invoice_date)} | {long_date(due)} | {euros(amount)} | {delay} |")
+    display(Markdown("\n".join(table)))
+```
+
+## Les clients règlent-ils dans les délais ?
+
+```{python}
+if not payments:
+    display(Markdown("Aucune facture n'a encore été réglée sur la période."))
+else:
+    weighting = ""
+    weighted_delay = kpi["amount_weighted_days_to_pay"]
+    if weighted_delay is not None:
+        weighting = f"En tenant compte de leur montant, ce délai atteint {days(weighted_delay)}. "
+        if term_days is not None and weighted_delay > term_days:
+            weighting += f"Il dépasse l'échéance prévue de {term_days}\u00a0jours. "
+    display(Markdown(
+        f"Les factures réglées l'ont été en {days(kpi['avg_days_to_pay'])} en moyenne. "
+        + weighting
+        + f"Au total, {percent(kpi['late_payment_rate'])} des factures réglées l'ont été après l'échéance. "
+        "Les factures encore impayées sont suivies séparément dans la section précédente. "
+        "Les barres hachurées signalent les clients dont le délai moyen dépasse l'échéance."
+    ))
+
+    figure = go.Figure()
+    figure.add_bar(
+        x=[float(row[3]) for row in payments],
+        # The delay sits in the axis label, so it stays readable whatever the bar color.
+        y=[f"{row[0]}, {row[3]:.0f} jours" for row in payments],
+        orientation="h",
+        marker=dict(
+            color=[ORANGE if row[3] > term_days else BLUE for row in payments],
+            pattern=favorable_pattern([row[3] <= term_days for row in payments]),
+            cornerradius=4,
+        ),
+        hovertemplate="%{y}<extra></extra>",
+    )
+    figure.add_vline(x=term_days, line=dict(color="#52514e", width=1, dash="dash"), annotation_text="Échéance", annotation_position="top")
+    figure.update_layout(height=300, xaxis=dict(visible=False, range=[0, float(payments[-1][3]) * 1.05]), yaxis=dict(automargin=True))
+    show_chart(figure, "Barres du délai moyen de paiement par client, avec l'échéance en repère")
+```
+
+## Les indicateurs en un coup d'œil
+
+```{python}
+table = [
+    "| Indicateur | Valeur | La question à laquelle il répond |",
+    "|:---|---:|:---|",
+    f"| Revenu annuel récurrent (ARR) | {euros(kpi['arr_eur'])} | Quel montant annuel représente le revenu mensuel récurrent actuel, s'il reste inchangé ? |",
+    f"| Revenu moyen par client (ARPA) | {euros(kpi['arpa_eur'])} | Combien rapporte un client chaque mois, en moyenne ? |",
+    f"| Rétention nette (NRR) | {percent(kpi['net_revenue_retention_rate'])} | Le revenu des clients présents il y a trois mois a-t-il progressé ou reculé ? |",
+    f"| Rétention brute (GRR) | {percent(kpi['gross_revenue_retention_rate'])} | Quelle part de leur revenu est conservée, hors hausses de revenu par client ? |",
+    f"| Réalisation du budget de chiffre d'affaires | {percent(kpi['billed_budget_attainment_rate'])} | L'entreprise a-t-elle facturé ce qu'elle prévoyait ? |",
+    f"| Réalisation de l'objectif de MRR | {percent(kpi['mrr_budget_attainment_rate'])} | Le revenu récurrent de fin de période atteint-il l'objectif ? |",
+    f"| Délai moyen de paiement | {days(kpi['avg_days_to_pay'])} | En combien de jours les factures déjà réglées ont-elles été payées ? |",
+    f"| Délai de paiement pondéré par les montants | {days(kpi['amount_weighted_days_to_pay'])} | Quel est ce délai en donnant plus de poids aux factures de montant élevé ? |",
+    f"| Factures réglées en retard | {percent(kpi['late_payment_rate'])} | Parmi les factures réglées, quelle part a été payée après l'échéance ? |",
+    f"| Délai d'encaissement (DSO) | {days(kpi['days_sales_outstanding'])} | Combien de jours de chiffre d'affaires restent à encaisser ? |",
+    f"| Part échue des factures à encaisser | {percent(kpi['overdue_share_rate'])} | Quelle part de ce qui reste dû a dépassé son échéance ? |",
+    f"| Poids des trois premiers clients | {percent(kpi['top_3_customers_share'])} | Le chiffre d'affaires dépend-il de quelques clients ? |",
+]
+display(Markdown("\n".join(table)))
+```
+
+## Lexique
+
+| Terme | Signification dans ce rapport |
+|---|---|
+| **Chiffre d'affaires (CA) facturé HT** | Montant des factures émises sur la période, payées ou non, hors taxes et hors annulations. Il se distingue des sommes encaissées et du revenu rattaché à une période comptable. |
+| **MRR (revenu mensuel récurrent)** | Somme des prix mensuels des abonnements actifs le dernier jour du mois. Il mesure le revenu récurrent à cette date, indépendamment des dates de facturation et de paiement. |
+| **ARR (revenu annuel récurrent)** | MRR de fin de période multiplié par 12. Cette annualisation suppose que les abonnements et leurs prix restent inchangés. Elle ne constitue pas une prévision. |
+| **ARPA (revenu moyen par client)** | MRR de fin de période divisé par le nombre de clients actifs. |
+| **Churn brut** | Part du MRR de début de mois perdue par résiliation ou baisse du revenu d'un client. |
+| **Rétention nette (NRR)** | Revenu récurrent conservé auprès des clients présents trois mois auparavant, rapporté à leur MRR de référence. Les nouveaux clients sont exclus. Un taux supérieur à 100 % signifie que les hausses chez les clients retenus dépassent les pertes. |
+| **Rétention brute (GRR)** | Part de ce même revenu conservée sans compter les hausses de revenu par client. Elle ne dépasse pas 100 %. |
+| **Échéance** | Date limite de paiement d'une facture. |
+| **Facture échue non réglée** | Facture encore impayée dont la date limite de paiement est dépassée. |
+| **Balance âgée** | Classement des factures à encaisser par tranche de retard, avec une catégorie pour celles qui ne sont pas encore échues. |
+| **Délai moyen de paiement** | Nombre moyen de jours entre l'émission d'une facture et son règlement, calculé uniquement sur les factures payées. |
+| **Délai de paiement pondéré par les montants** | Moyenne des délais des factures réglées, pondérée par leur montant. Une facture de 200 € pèse deux fois plus qu'une facture de 100 €. Les factures encore impayées sont exclues. |
+| **DSO** | Montant restant à encaisser, divisé par le montant facturé sur la période et multiplié par le nombre de jours de cette période. Il exprime l'encours en jours de facturation et est calculé ici hors taxes. |
+
+::: {.report-note}
+Retrouvez la démarche, les règles de calcul et le code du projet sur [GitHub](https://github.com/MelvinBrdt/saas-revenue-analytics).
+:::
